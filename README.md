@@ -46,12 +46,12 @@ of both tabs closing). Cost of a match: one 0.25 vCPU server for about 90 second
 
 | Placeholder | Where it comes from | Where it goes |
 |---|---|---|
-| `<registry-project>` | Edgegap dashboard > Container Registry (looks like `edgegap-xxxxxxxx`) | GitHub variable `EDGEGAP_REGISTRY_PROJECT` |
-| registry username / token | Container Registry > Credentials | GitHub secrets `EDGEGAP_REGISTRY_USERNAME`, `EDGEGAP_REGISTRY_TOKEN` (never in the code) |
+| `<registry-project>` | `POST /v3/container-registry` (looks like `edgegap-xxxxxxxx`) | Image name; the workflow and the setup script read it from the API |
+| Edgegap API token | Dashboard > Account > API tokens | `EDGEGAP_API_TOKEN` environment variable, or the GitHub secret `EDGEGAP_API_TOKEN` (never in the code) |
 | `<image-tag>` | The build summary of the Server image workflow (`YYYYMMDD-HHMM`) | App version tag and name, `matchmaker/turf-painters.json` |
-| `<server-url>` | Deployments > your deployment: `wss://<fqdn>:<external port>` | `?server=` on the page URL (step 6) |
+| `<server-url>` | Your deployment (`edgegap_deploy`, or the dashboard's Deployments): `wss://<fqdn>:<external port>` | `?server=` on the page URL (step 6) |
 | `<page-origin>` | Where you serve `client/` (`http://localhost:8080`, `https://<org>.github.io`...) | `allowed_cors_origins` in `matchmaker/turf-painters.json` |
-| `<matchmaker-url>`, `<matchmaker-token>` | Matchmaker page > API URL and Auth Token | `client/config.js` |
+| `<matchmaker-url>`, `<matchmaker-token>` | `GET /v3/managed-services/matchmaking/instances/{id}/access` (the setup script prints them) | `client/config.js` |
 
 The matchmaker Auth Token is a client token: it can only ask for matches and is made to ship in
 game pages. Never put your Edgegap API token in the page, the repo or the image.
@@ -170,17 +170,66 @@ id is the server's player id, and only your own painter says YOU.
 **Done when:** `npm install && npm run test:local` prints `PASS`, and two tabs on the local page
 (**Local server :7777**) see the same match.
 
+## Set up with the API
+
+One script sets up the Edgegap side with API v3: the container registry (created if needed), a
+short-lived push credential (deleted after the push), the app and an app version named with a UTC
+timestamp, and a matchmaker created from `matchmaker/turf-painters.json` and started. It prints the
+matchmaker URL and token. It needs Node.js 22 and Docker. Create an API token (dashboard > Account >
+API tokens), then:
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+node scripts/edgegap-setup.mjs --origin https://<org>.github.io
+```
+
+PowerShell: `$env:EDGEGAP_API_TOKEN = "token <your API token>"`, then the same `node` command.
+`--origin` adds the origin that serves your page to `allowed_cors_origins` (`http://localhost:8080`
+is already there). The script is idempotent: it reuses the registry, the app, the version and a
+matchmaker with the same `--name` (default `turf-painters`). `--app`, `--version`, `--skip-image`
+and `--skip-matchmaker` are in the script header; `--delete` stops and removes the matchmaker. The
+URL and token are only printed, never written to a tracked file: paste them into the git-ignored
+`client/config.local.js`. The free tier runs up to 3 matchmakers per organization.
+
+The same calls by hand (`$AUTH` is `token <your API token>`):
+
+```bash
+# registry project (idempotent, no body) and a short-lived push credential
+curl -X POST https://api.edgegap.com/v3/container-registry -H "Authorization: $AUTH"
+curl -X POST https://api.edgegap.com/v3/container-registry/short-lived-credentials \
+  -H "Authorization: $AUTH" -H 'Content-Type: application/json' -d '{"label":"turf-painters"}'
+#   docker login registry.edgegap.com --username <username> --password-stdin   (secret on stdin)
+#   docker push registry.edgegap.com/<registry-project>/turf-painters:<image-tag>
+curl -X DELETE https://api.edgegap.com/v3/container-registry/short-lived-credentials/<id> -H "Authorization: $AUTH"
+
+# app + app version (port 7777 WS with TLS Upgrade, the three env vars of step 5)
+curl -X POST https://api.edgegap.com/v1/app -H "Authorization: $AUTH" -H 'Content-Type: application/json' \
+  -d '{"name":"turf-painters","is_active":true,"image":"<base64 icon>"}'
+curl -X POST https://api.edgegap.com/v1/app/turf-painters/version -H "Authorization: $AUTH" -H 'Content-Type: application/json' \
+  -d '{"name":"<image-tag>","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap","docker_image":"<registry-project>/turf-painters","docker_tag":"<image-tag>","req_cpu":256,"req_memory":512,"req_video":0,"max_duration":30,"restart_policy":"never","ports":[{"name":"gameport","port":7777,"protocol":"WS","to_check":true,"tls_upgrade":true}],"envs":[{"key":"EMPTY_TIMEOUT_S","value":"15","is_hidden":false},{"key":"FIRST_JOIN_TIMEOUT_S","value":"60","is_hidden":false},{"key":"RESULTS_SECONDS","value":"8","is_hidden":false}]}'
+
+# matchmaker: create from the committed config, start, read URL + token
+curl -X POST https://api.edgegap.com/v3/managed-services/matchmaking/instances -H "Authorization: $AUTH" -H 'Content-Type: application/json' \
+  -d '{"name":"turf-painters","description":"Turf Painters","config":<matchmaker/turf-painters.json with the image tag>,"tier":"free","location":null,"service_version":"3.3.3"}'
+curl -X POST https://api.edgegap.com/v3/managed-services/matchmaking/instances/<id>/start -H "Authorization: $AUTH"
+curl https://api.edgegap.com/v3/managed-services/matchmaking/instances/<id>/access -H "Authorization: $AUTH"
+```
+
+Prefer clicking? The dashboard offers the same steps (Container Registry, Applications, Matchmakers);
+steps 4, 5 and 7 below describe both ways.
+
 ## Step 4: Build the server image with GitHub Actions
 
 `.github/workflows/server-image.yml` builds the server on every push to `main` (and on demand),
 checks the rules match the artifact, runs the local match test, and pushes the image to the
-Edgegap Container Registry as `registry.edgegap.com/<registry-project>/turf-painters:<image-tag>`.
+Edgegap Container Registry (with a short-lived credential from the API) as `registry.edgegap.com/<registry-project>/turf-painters:<image-tag>`.
 
-One-time setup in the GitHub repo (Settings > Secrets and variables > Actions):
+One-time setup in the GitHub repo (Settings > Secrets and variables > Actions): the secret
+`EDGEGAP_API_TOKEN` (the value starts with `token `). Each run asks the API for the registry project
+and a short-lived push credential, and deletes the credential when the build ends.
 
-1. Variable `EDGEGAP_REGISTRY_PROJECT` = `<registry-project>`.
-2. Secrets `EDGEGAP_REGISTRY_USERNAME` and `EDGEGAP_REGISTRY_TOKEN` from the Credentials box. Don't
-   click Regenerate Token if other projects already push to that registry.
+Prefer to push from your own machine? `node scripts/edgegap-setup.mjs` builds, pushes and creates the
+version in one go (see Set up with the API).
 
 > **Pitfall:** with its default settings, `docker/build-push-action` adds provenance attestations,
 > which wrap the image in a multi-manifest index. Edgegap then fails with "Unable to pull image from
@@ -188,9 +237,10 @@ One-time setup in the GitHub repo (Settings > Secrets and variables > Actions):
 
 **Done when:** the workflow's summary shows `Pushed registry.edgegap.com/...:<image-tag>`.
 
-## Step 5: Create the app version in the Edgegap dashboard
+## Step 5: Create the app version
 
-Applications > Create application (`turf-painters`), then the version form:
+The setup script (or the `/v1/app` calls above) creates the application `turf-painters` and this
+version. In the dashboard: Applications > Create application, then the version form:
 
 | Setting | Value | Why |
 |---|---|---|
@@ -228,13 +278,16 @@ list by itself once the match is over and everyone has left.
 
 For a **Find match** button that groups strangers and starts a server for each match:
 
+With the API, `node scripts/edgegap-setup.mjs --origin <page-origin>` does steps 1 to 3 and prints the
+URL and token. In the dashboard:
+
 1. In `matchmaker/turf-painters.json`, set `application.version` to `<image-tag>` and list every
    `<page-origin>` in `allowed_cors_origins` (scheme + host + port; the file starts with
    `http://localhost:8080`).
 2. Matchmakers > Create Matchmaker, upload the file, **Create and Start**. The dashboard may warn
    that the image "is not cached" or "not valid" when it can't check a private registry: continue,
    the end-to-end test proves it.
-3. Copy the **API URL** and **Auth Token** into `client/config.js` (or a git-ignored
+3. Copy the API URL and Auth Token (the script prints them; the dashboard shows them on the matchmaker page) into `client/config.js` (or a git-ignored
    `client/config.local.js` with the same shape, or `?mm=<url>&token=<token>` on the page URL).
 
 The profile `turf-painters` matches 2 to 4 players. After 20 seconds in the queue, a lone player gets a
@@ -275,7 +328,7 @@ Nothing here should run non-stop:
 - Each match server stops itself when the match ends (or 15 s after everyone leaves, or 60 s if
   nobody joins; 30 minutes at most). Stop a direct deployment from step 6 yourself if nobody joined
   it.
-- **Stop or delete the matchmaker** when you're done testing. On the free tier it stops by itself
+- **Stop or delete the matchmaker** when you're done testing (`node scripts/edgegap-setup.mjs --delete`). On the free tier it stops by itself
   about 3 hours after each start; Start or Quick Restart brings it back for the next session.
 - If you published the page, players only get "Could not find a match" while the matchmaker is
   off; **Play vs bots** keeps working. Unpublish it (Settings > Pages) if you don't want it up.
@@ -288,7 +341,7 @@ Nothing here should run non-stop:
 | `split-artifact: markers not found` | The file lost the marker lines. Ask ChatGPT to put back the exact lines `/* RULES:BEGIN */` and `/* RULES:END */`. |
 | `split-artifact: the rules block uses browser-only or module code` | It names the line. Ask ChatGPT to move that code outside the block (drawing, sounds and timers belong to the page). |
 | CI fails at "client/rules.js matches the artifact's rules block" | You saved a new file without running `npm run split`. Run it and commit `client/rules.js`. |
-| Deployment log: "Unable to pull image from registry" | `provenance: false` / `sbom: false` in the build, check the registry secrets, then put the new tag on the version. |
+| Deployment log: "Unable to pull image from registry" | `provenance: false` / `sbom: false` in the build, check the `EDGEGAP_API_TOKEN` secret, then put the new tag on the version. |
 | Find match fails immediately in the browser | The page's origin is missing from `allowed_cors_origins`, the matchmaker is stopped, or `client/config.js` has the wrong URL or token. |
 | "Server starting, connecting (n/10)" | Normal for a few seconds after a server is assigned. If it never connects, check the port is WS with TLS Upgrade on. |
 | Matched but the page shows nobody else | Both players must queue within 20 seconds of each other, or each gets their own match with bots. |
@@ -312,7 +365,8 @@ Nothing here should run non-stop:
 - `client/rules.js`: generated from the artifact. Imported by the page and by the server.
 - `client/index.html`: ChatGPT's page with online play added; `client/online.js`, `net.js`, `config.js`: Edgegap JS SDK matchmaking, the WebSocket client, the matchmaker settings.
 - `server/`: room, phases, bots, self-stop (Edgegap templates); `game.js` wraps the rules.
-- `matchmaker/turf-painters.json`: matchmaker config to upload in the Edgegap dashboard.
+- `matchmaker/turf-painters.json`: matchmaker config used by the setup script (or uploaded in the dashboard).
+- `scripts/edgegap-setup.mjs`: registry, image push, app version and matchmaker with API v3.
 - `tests/`: local match test and matchmaker end-to-end test.
 - `.github/workflows/`: server image build, matchmaker e2e, optional GitHub Pages.
 
